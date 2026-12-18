@@ -88,11 +88,15 @@
     if (typeof VideoEncoder === 'undefined' || typeof VideoDecoder === 'undefined') return { ok: false, why: 'This browser cannot compress video here. Use a recent Chrome, Edge or Safari (16.4 or newer).' };
     return { ok: true };
   }
-  async function pickCodec(MB, w, h, bitrate) {
+  async function pickAudio(MB, list, abr) {
+    for (const c of list) { try { if (await MB.canEncodeAudio(c, { numberOfChannels: 2, sampleRate: 48000, bitrate: abr || 96000 })) return c; } catch (e) { } }
+    return null;
+  }
+  async function pickCodec(MB, w, h, bitrate, abr) {
     // MP4 (H.264) plays everywhere, so prefer it. If the device cannot encode H.264, fall back to WebM (VP9).
-    if (await MB.canEncodeVideo('avc', { width: w, height: h, bitrate })) return { fmt: 'mp4', v: 'avc', a: 'aac', ext: 'mp4', label: 'MP4 (H.264)' };
+    if (await MB.canEncodeVideo('avc', { width: w, height: h, bitrate })) return { fmt: 'mp4', v: 'avc', a: await pickAudio(MB, ['aac', 'opus'], abr), ext: 'mp4', label: 'MP4 (H.264)' };
     const v = await MB.getFirstEncodableVideoCodec(['vp9', 'vp8', 'av1'], { width: w, height: h, bitrate });
-    if (v) return { fmt: 'webm', v, a: 'opus', ext: 'webm', label: 'WebM (' + v.toUpperCase() + ')' };
+    if (v) return { fmt: 'webm', v, a: await pickAudio(MB, ['opus', 'vorbis'], abr), ext: 'webm', label: 'WebM (' + v.toUpperCase() + ')' };
     return null;
   }
   const plan = () => {
@@ -155,7 +159,7 @@
     const t0 = Date.now(); let input = null, output = null, verify = null;
     try {
       const MB = await getMediabunny();
-      const codec = await pickCodec(MB, p.w, p.h, p.vbr);
+      const codec = await pickCodec(MB, p.w, p.h, p.vbr, p.abr);
       if (!codec) throw new Error('NOENCODER');
       try { if (navigator.wakeLock) wake = await navigator.wakeLock.request('screen'); } catch (e) { }
       input = new MB.Input({ source: new MB.BlobSource(f), formats: MB.ALL_FORMATS });
@@ -163,8 +167,10 @@
       const mute = $id('mute').checked || !meta.hasAudio;
       conv = await MB.Conversion.init({ input, output,
         video: { codec: codec.v, width: p.w, height: p.h, fit: 'fill', bitrate: p.vbr },
-        audio: mute ? { discard: true } : { codec: codec.a, bitrate: p.abr } });
+        audio: mute || !codec.a ? { discard: true } : { codec: codec.a, bitrate: p.abr } });
       if (!conv.isValid) throw new Error('NOTRACKS');
+      // Sound is only kept if this browser can encode it. Never claim sound that is not in the file.
+      const lostSound = !mute && meta.hasAudio && (!codec.a || conv.discardedTracks.some(d => (d.track.isAudioTrack ? d.track.isAudioTrack() : d.track.type === 'audio') && d.reason !== 'discarded_by_user'));
       conv.onProgress = x => { const pc = Math.min(99, Math.round(x * 100)), el = (Date.now() - t0) / 1000; $id('p-bar').value = pc; $id('p-text').textContent = pc + '% · ' + fmtTime(el) + ' elapsed' + (pc > 3 ? ' · about ' + fmtTime(el * (100 - pc) / pc) + ' left' : '') + ' · ' + codec.label; };
       await conv.execute();
       const buf = output.target.buffer; if (!buf || !buf.byteLength) throw new Error('EMPTY');
@@ -177,7 +183,7 @@
       for (const t of [await vt.getFirstTimestamp(), dur / 2]) { const sm = await sink.getSample(t); if (!sm) throw new Error('BADOUTPUT'); sm.close(); }
       if (Math.abs(dur - meta.duration) > Math.max(1.5, meta.duration * 0.05)) throw new Error('BADOUTPUT');
       const blob = new Blob([buf], { type: codec.fmt === 'mp4' ? 'video/mp4' : 'video/webm' });
-      showResult(f, blob, codec, (Date.now() - t0) / 1000);
+      showResult(f, blob, codec, (Date.now() - t0) / 1000, lostSound);
     } catch (e) {
       prog.hidden = true; const m = String(e && e.message || e);
       if (e && e.name === 'ConversionCanceledError' || /cancel/i.test(e && e.name || '')) toast('Stopped. Nothing was saved.', 'info');
@@ -196,7 +202,7 @@
   });
   $id('cancel-btn').addEventListener('click', () => { if (conv) conv.cancel(); });
 
-  function showResult(f, blob, codec, secs) {
+  function showResult(f, blob, codec, secs, lostSound) {
     prog.hidden = true; summary.hidden = false;
     const saved = Math.round((1 - blob.size / f.size) * 100), smaller = blob.size < f.size;
     if (outUrl) URL.revokeObjectURL(outUrl); outUrl = URL.createObjectURL(blob);
@@ -204,6 +210,7 @@
     summary.innerHTML = smaller
       ? `<strong>${fmt(f.size)} &rarr; ${fmt(blob.size)} (&minus;${saved}%)</strong><br>${codec.label}, finished in ${fmtTime(secs)}. The result was opened and checked.<div class="action-row"><button class="btn-primary" id="dl-btn">&#8659; Download video</button></div>`
       : `<strong>Not smaller: ${fmt(f.size)} &rarr; ${fmt(blob.size)} (+${-saved}%)</strong><br>This video is already well compressed, so re-encoding made it bigger. Keep your original, or try "Smaller file" or a lower resolution.<div class="action-row"><button class="btn-primary" id="orig-btn">Keep original</button><button class="btn-secondary" id="dl-btn">Download the bigger version anyway</button></div>`;
+    if (lostSound) { const w = document.createElement('p'); w.setAttribute('role', 'alert'); w.style.cssText = 'margin:10px 0 0;font-weight:600'; w.textContent = 'Warning: this browser could not keep the sound, so this video has no sound. Try a recent Chrome or Edge, or keep your original.'; summary.insertBefore(w, summary.querySelector('.action-row')); }
     $id('dl-btn').addEventListener('click', () => download(blob, name));
     const ob = $id('orig-btn'); if (ob) ob.addEventListener('click', () => download(f, f.name));
   }
